@@ -130,3 +130,8 @@ type BeatClip struct {
 	In       *float64 `json:"in"`
 	Out      *float64 `json:"out"`
 }
+
+type MediaCleanup struct {
+	ClipID string `gorm:"primaryKey"`
+	Path   string `gorm:"not null"`
+}

@@ -15,6 +15,7 @@ function brollApp() {
     ],
     library: [],
     libraryQuery: '',
+    libraryLoadGeneration: 0,
     activeProjectFilter: null,
     projects: [],
     showNewProject: false,
@@ -23,10 +24,12 @@ function brollApp() {
     pendingProjectId: '',
     preview: null,
     clipDetails: null,
+    clipDetailsOpener: null,
     clipProjectId: '',
     dlStates: {},
     toasts: [],
     beats: [],
+    beatLoadGeneration: 0,
     activeBeatId: '',
     newBeatDescription: '',
     beatDraft: null,
@@ -229,8 +232,11 @@ function brollApp() {
     },
 
     async loadLibrary() {
+      const generation = ++this.libraryLoadGeneration;
       const response = await this.request('/api/library');
-      this.library = await response.json();
+      const library = await response.json();
+      if (generation !== this.libraryLoadGeneration) return;
+      this.library = library;
       this.dlStates = Object.fromEntries(this.library.map(clip => [
         clip.id, clip.status === 'complete' ? 'done' : clip.status === 'error' ? 'error' : 'active',
       ]));
@@ -254,16 +260,44 @@ function brollApp() {
       });
     },
 
-    openDetails(clip) {
+    openDetails(clip, opener = document.activeElement) {
+      if (!clip) return;
+      this.clipDetailsOpener = opener;
       this.clipDetails = { ...clip, tags: clip.tags || '', notes: clip.notes || '' };
       this.clipProjectId = '';
+      this.$nextTick(() => {
+        const dialog = this.$refs.clipDetailsDialog;
+        if (dialog && !dialog.open) dialog.showModal();
+      });
+    },
+
+    closeDetails() {
+      const opener = this.clipDetailsOpener;
+      this.$refs.clipDetailsDialog?.close();
+      this.clipDetails = null;
+      this.clipDetailsOpener = null;
+      this.$nextTick(() => {
+        if (opener?.getClientRects().length && !opener.disabled) opener.focus();
+        else this.$refs.librarySearch?.focus();
+      });
+    },
+
+    trapDetailsTab(event) {
+      const focusable = [...event.currentTarget.querySelectorAll('button, input, select, textarea, a[href]')]
+        .filter(control => !control.disabled && control.tabIndex >= 0 && control.getClientRects().length);
+      const first = focusable[0];
+      const last = focusable.at(-1);
+      if (event.shiftKey ? document.activeElement === first : document.activeElement === last) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
     },
 
     async saveDetails() {
       const { id, tags, notes, reviewed } = this.clipDetails;
       await this.update(async () => {
         await this.request('/api/library/' + encodeURIComponent(id), 'PATCH', { tags, notes, reviewed });
-        this.clipDetails = null;
+        this.closeDetails();
         await this.loadLibrary();
         await this.loadBeats();
       });
@@ -317,11 +351,12 @@ function brollApp() {
     },
 
     async loadBeats() {
+      const generation = ++this.beatLoadGeneration;
       const project = this.projectId;
       if (!project) return;
       const response = await this.request(this.projectPath(project) + '/beats');
       const beats = await response.json();
-      if (this.projectId !== project) return;
+      if (this.projectId !== project || generation !== this.beatLoadGeneration) return;
       this.beats = beats;
       if (!this.activeBeat) this.activeBeatId = beats[0]?.id || '';
     },
@@ -388,11 +423,12 @@ function brollApp() {
     },
 
     async exportProject() {
+      const url = this.projectPath() + '/export';
       this.exporting = true;
       try {
         // Let the browser stream the ZIP directly to disk, even for large projects.
-        const response = await this.request(this.projectPath() + '/export?check=1');
-        if (response.ok) window.location.assign(this.projectPath() + '/export');
+        const response = await this.request(url + '?check=1');
+        if (response.ok) window.location.assign(url);
       } catch (err) {
         this.toast(err.message, 'error');
       } finally {

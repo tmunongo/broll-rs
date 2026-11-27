@@ -66,6 +66,14 @@ func (app *App) handleExport(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusConflict, "Download each selected clip before exporting")
 			return
 		}
+		if (row.pick.In != nil || row.pick.Out != nil) && video.Duration == nil {
+			jsonError(w, http.StatusConflict, "Cannot verify in/out points for a selected clip with unknown duration")
+			return
+		}
+		if !validClipRange(row.pick.BeatClip, video.Duration) {
+			jsonError(w, http.StatusConflict, "Correct the in/out points on the selected clips before exporting")
+			return
+		}
 	}
 
 	if r.URL.Query().Get("check") == "1" {

@@ -444,6 +444,16 @@ header {
   display: flex; align-items: center; justify-content: center;
   padding: 40px; backdrop-filter: blur(4px);
 }
+.clip-details-dialog {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  border: 0;
+  color: inherit;
+}
+.clip-details-dialog:not([open]) { display: none; }
+.clip-details-dialog > .modal-box { max-height: 100%; overflow: auto; }
 .modal-box {
   background: var(--surface); border: 1px solid var(--border-h);
   border-radius: 4px; width: 100%; max-width: 540px;

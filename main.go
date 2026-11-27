@@ -71,7 +71,9 @@ func main() {
 		defer close(workerDone)
 		services.RunDownloads(ctx, gormDB, cfg)
 	}()
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -80,5 +82,6 @@ func main() {
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("HTTP server failed: %v", err)
 	}
+	<-shutdownDone
 	<-workerDone
 }

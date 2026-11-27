@@ -108,7 +108,7 @@ func DoArchiveSearch(ctx context.Context, client *http.Client, searchURL, query 
 			DownloadURL: &dl,
 			License:     license,
 			SourceURL:   fmt.Sprintf("%s/details/%s", ArchiveBaseURL, url.PathEscape(id)),
-			Creator:     parseArchiveTitle(doc.Creator, ""),
+			Creator:     parseArchiveCreators(doc.Creator),
 			LicenseURL:  licenseURL,
 		})
 	}
@@ -129,6 +129,24 @@ func parseArchiveTitle(raw json.RawMessage, defaultID string) string {
 		return arr[0]
 	}
 	return defaultID
+}
+
+func parseArchiveCreators(raw json.RawMessage) string {
+	var names []string
+	if err := json.Unmarshal(raw, &names); err != nil {
+		name := parseArchiveTitle(raw, "")
+		if strings.TrimSpace(name) != "" {
+			return name
+		}
+		return ""
+	}
+	creators := make([]string, 0, len(names))
+	for _, name := range names {
+		if strings.TrimSpace(name) != "" {
+			creators = append(creators, name)
+		}
+	}
+	return strings.Join(creators, ", ")
 }
 
 func parseArchiveRuntime(raw json.RawMessage) *float64 {

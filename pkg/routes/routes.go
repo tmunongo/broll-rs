@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -267,10 +268,33 @@ func (app *App) saveSearchBatch(batch searchBatch) error {
 		return nil
 	}
 	clips := make([]models.SearchClip, 0, len(batch.results))
+	ids := make([]string, 0, len(batch.results))
 	for _, result := range batch.results {
 		clips = append(clips, models.SearchClip{VideoResult: result})
+		ids = append(ids, result.ID)
 	}
-	return app.DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&clips).Error
+	if err := app.DB.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "id"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"source", "duration", "thumbnail", "preview_url", "download_url", "license",
+			"source_url", "creator", "license_url", "width", "height",
+		}),
+	}).Create(&clips).Error; err != nil {
+		return err
+	}
+
+	var saved []models.SearchClip
+	if err := app.DB.Select("id", "title").Find(&saved, "id IN ?", ids).Error; err != nil {
+		return err
+	}
+	titles := make(map[string]string, len(saved))
+	for _, clip := range saved {
+		titles[clip.ID] = clip.Title
+	}
+	for i := range batch.results {
+		batch.results[i].Title = titles[batch.results[i].ID]
+	}
+	return nil
 }
 
 func (app *App) handleStartDownload(w http.ResponseWriter, r *http.Request) {
@@ -278,7 +302,7 @@ func (app *App) handleStartDownload(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&req); err != nil || req.ID == "" || len(req.ID) > 220 {
+	if err := decoder.Decode(&req); err != nil || req.ID == "" || len(req.ID) > 220 || decoder.Decode(new(json.RawMessage)) != io.EOF {
 		jsonError(w, http.StatusBadRequest, "Expected a clip ID and optional project ID")
 		return
 	}
@@ -287,6 +311,13 @@ func (app *App) handleStartDownload(w http.ResponseWriter, r *http.Request) {
 		var clip models.LibraryVideo
 		err := tx.First(&clip, "id = ?", req.ID).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			var cleanup models.MediaCleanup
+			switch err := tx.Select("clip_id").First(&cleanup, "clip_id = ?", req.ID).Error; {
+			case err == nil:
+				return errMediaCleanup
+			case !errors.Is(err, gorm.ErrRecordNotFound):
+				return err
+			}
 			var candidate models.SearchClip
 			if err := tx.First(&candidate, "id = ?", req.ID).Error; err != nil {
 				return err
@@ -316,6 +347,8 @@ func (app *App) handleStartDownload(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, gorm.ErrRecordNotFound):
 			jsonError(w, http.StatusNotFound, "Clip or project not found")
+		case errors.Is(err, errMediaCleanup):
+			jsonError(w, http.StatusConflict, "Previous media removal is pending. Try again shortly.")
 		case errors.Is(err, errNoDownload):
 			jsonError(w, http.StatusUnprocessableEntity, "This result has no downloadable media")
 		default:
@@ -334,6 +367,7 @@ func (app *App) handleStartDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 var errNoDownload = errors.New("no downloadable media")
+var errMediaCleanup = errors.New("media cleanup pending")
 
 func addProjectClip(tx *gorm.DB, projectID, clipID string) error {
 	var project models.Project
@@ -352,7 +386,7 @@ func (app *App) handleDownloadRetry(w http.ResponseWriter, r *http.Request) {
 	}
 	updates := map[string]any{"status": "pending", "job_error": ""}
 	var candidate models.SearchClip
-	if err := app.DB.First(&candidate, "id = ?", id).Error; err == nil && candidate.DownloadURL != nil {
+	if err := app.DB.First(&candidate, "id = ?", id).Error; err == nil && candidate.DownloadURL != nil && *candidate.DownloadURL != "" {
 		record.OriginalURL = candidate.DownloadURL
 		updates["original_url"] = candidate.DownloadURL
 	}
@@ -393,29 +427,30 @@ func (app *App) handleDownloadStatus(w http.ResponseWriter, r *http.Request) {
 func (app *App) handleListLibrary(w http.ResponseWriter, r *http.Request) {
 	projectID := r.URL.Query().Get("project_id")
 
-	var videos []models.LibraryVideo
-	query := app.DB.Table("videos v").
-		Select("v.*, p.name as project_name").
-		Joins("LEFT JOIN projects p ON v.project_id = p.id")
-
-	if projectID != "" {
-		query = query.Where("v.project_id = ? OR EXISTS (SELECT 1 FROM project_clips WHERE clip_id = v.id AND project_id = ?)", projectID, projectID)
-	}
-
-	if err := query.Order("v.created_at DESC").Scan(&videos).Error; err != nil {
-		jsonError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	if videos == nil {
-		videos = []models.LibraryVideo{}
-	}
-
+	videos := []models.LibraryVideo{}
 	var memberships []models.ProjectClip
-	if err := app.DB.Find(&memberships).Error; err != nil {
-		jsonError(w, http.StatusInternalServerError, "Could not load project membership")
+	err := app.DB.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		query := tx.Table("videos v").
+			Select("v.*, p.name as project_name").
+			Joins("LEFT JOIN projects p ON v.project_id = p.id")
+		if projectID != "" {
+			query = query.Where("v.project_id = ? OR EXISTS (SELECT 1 FROM project_clips WHERE clip_id = v.id AND project_id = ?)", projectID, projectID)
+		}
+		if err := query.Session(&gorm.Session{}).Order("v.created_at DESC").Scan(&videos).Error; err != nil {
+			return err
+		}
+		if len(videos) == 0 {
+			return nil
+		}
+		// Reuse the filter without binding one SQL parameter per returned clip.
+		return tx.Where("clip_id IN (?)", query.Select("v.id")).Find(&memberships).Error
+	})
+	if err != nil {
+		log.Printf("List library: %v", err)
+		jsonError(w, http.StatusInternalServerError, "Could not load library")
 		return
 	}
+
 	byClip := make(map[string][]string)
 	for _, member := range memberships {
 		byClip[member.ClipID] = append(byClip[member.ClipID], member.ProjectID)
@@ -428,48 +463,50 @@ func (app *App) handleListLibrary(w http.ResponseWriter, r *http.Request) {
 
 func (app *App) handleDeleteLibrary(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	var vid models.LibraryVideo
-	if err := app.DB.First(&vid, "id = ?", id).Error; err != nil {
-		jsonError(w, http.StatusNotFound, "Clip not found")
-		return
-	}
-	if vid.Status == "downloading" || vid.Status == "pending" {
-		jsonError(w, http.StatusConflict, "Wait for the download to finish")
-		return
-	}
-	err := app.DB.Transaction(func(tx *gorm.DB) error {
+	err := app.DB.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var vid models.LibraryVideo
+		if err := tx.First(&vid, "id = ?", id).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			// A repeated DELETE can retry an unlink that failed after catalog removal.
+			return tx.First(&models.MediaCleanup{}, "clip_id = ?", id).Error
+		}
+		if vid.Status == "downloading" || vid.Status == "pending" {
+			return errActiveDownload
+		}
+		if vid.Filepath != nil && *vid.Filepath != "" {
+			if err := services.ValidateMediaRemoval(app.Config.DownloadsDir, *vid.Filepath); err != nil {
+				return err
+			}
+			if err := tx.Create(&models.MediaCleanup{ClipID: id, Path: *vid.Filepath}).Error; err != nil {
+				return err
+			}
+		}
 		if err := tx.Delete(&models.ProjectClip{}, "clip_id = ?", id).Error; err != nil {
 			return err
 		}
 		if err := tx.Delete(&models.BeatClip{}, "clip_id = ?", id).Error; err != nil {
 			return err
 		}
-		res := tx.Delete(&models.LibraryVideo{}, "id = ? AND status = ?", id, vid.Status)
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected != 1 {
-			return errActiveDownload
-		}
-		if vid.Filepath != nil {
-			root, relative, err := app.openMediaRoot(*vid.Filepath)
-			if err != nil {
-				return err
-			}
-			defer root.Close()
-			if err := root.Remove(relative); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-		return nil
+		return tx.Delete(&vid).Error
 	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		jsonError(w, http.StatusNotFound, "Clip not found")
+		return
+	}
 	if errors.Is(err, errActiveDownload) {
-		jsonError(w, http.StatusConflict, "The download state changed. Refresh and retry.")
+		jsonError(w, http.StatusConflict, "Wait for the download to finish")
 		return
 	}
 	if err != nil {
 		log.Printf("Delete clip: %v", err)
 		jsonError(w, http.StatusInternalServerError, "Could not remove clip")
+		return
+	}
+	if err := services.CompleteMediaCleanup(r.Context(), app.DB, app.Config.DownloadsDir, id); err != nil {
+		log.Printf("Clean up media for %s: %v", id, err)
+		jsonError(w, http.StatusInternalServerError, "Clip removed from the catalog. Media cleanup will retry.")
 		return
 	}
 	jsonResponse(w, http.StatusOK, map[string]string{"deleted": id})
@@ -501,28 +538,11 @@ func (app *App) handleUpdateTags(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, map[string]string{"id": id, "tags": body.Tags})
 }
 
-func (app *App) openMediaRoot(path string) (*os.Root, string, error) {
-	absoluteRoot, err := filepath.Abs(app.Config.DownloadsDir)
-	if err != nil {
-		return nil, "", err
-	}
-	absolutePath, err := filepath.Abs(path)
-	if err != nil {
-		return nil, "", err
-	}
-	relative, err := filepath.Rel(absoluteRoot, absolutePath)
-	if err != nil || !filepath.IsLocal(relative) || relative == "." {
-		return nil, "", errors.New("invalid media location")
-	}
-	root, err := os.OpenRoot(absoluteRoot)
-	return root, relative, err
-}
-
 func (app *App) openClipFile(clip models.LibraryVideo) (*os.File, error) {
 	if clip.Status != "complete" || clip.Filepath == nil {
 		return nil, os.ErrNotExist
 	}
-	root, relative, err := app.openMediaRoot(*clip.Filepath)
+	root, relative, err := services.OpenMediaRoot(app.Config.DownloadsDir, *clip.Filepath)
 	if err != nil {
 		return nil, err
 	}

@@ -80,6 +80,7 @@ func TestDoArchiveSearchParsesResponse(t *testing.T) {
 						"identifier": "test-vid-2",
 						"title":      []string{"Test Video 2 array"},
 						"runtime":    "0:30.5",
+						"creator":    []string{"", "Director", " ", "Producer"},
 					},
 				},
 			},
@@ -104,7 +105,7 @@ func TestDoArchiveSearchParsesResponse(t *testing.T) {
 	}
 
 	r2 := results[1]
-	if r2.Title != "Test Video 2 array" || r2.Duration == nil || *r2.Duration != 30.5 {
+	if r2.Title != "Test Video 2 array" || r2.Duration == nil || *r2.Duration != 30.5 || r2.Creator != "Director, Producer" {
 		t.Errorf("unexpected content for result 1: %+v", r2)
 	}
 }

@@ -132,5 +132,5 @@ func migrateCatalog(tx *gorm.DB) error {
 			}
 		}
 	}
-	return migrator.AutoMigrate(&models.SearchClip{}, &models.ProjectClip{}, &models.Beat{}, &models.BeatClip{})
+	return migrator.AutoMigrate(&models.SearchClip{}, &models.ProjectClip{}, &models.Beat{}, &models.BeatClip{}, &models.MediaCleanup{})
 }

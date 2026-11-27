@@ -238,7 +238,7 @@
                 <button
                   class="card-btn"
                   :class="dlClass(video.id)"
-                  @click.stop="dlStates[video.id] === 'error' ? openDetails(library.find(clip => clip.id === video.id)) : openDownloadModal(video)"
+                  @click.stop="dlStates[video.id] === 'error' ? openDetails(library.find(clip => clip.id === video.id), $event.currentTarget) : openDownloadModal(video)"
                   :disabled="!video.download_url || dlStates[video.id] === 'active'"
                   x-text="dlLabel(video.id)"
                 ></button>
@@ -271,7 +271,7 @@
         <button class="btn btn-ghost btn-sm" @click="update(() => loadLibrary())" aria-label="Refresh library">↺</button>
       </div>
 
-      <input class="catalog-field library-search" type="search" x-model="libraryQuery" aria-label="Search library" placeholder="Search titles, tags, and notes" />
+      <input class="catalog-field library-search" type="search" x-ref="librarySearch" x-model="libraryQuery" aria-label="Search library" placeholder="Search titles, tags, and notes" />
       <div class="library-scroll">
         <div class="empty-state" x-show="filteredLibrary.length === 0" style="padding:28px 8px;">
           <div class="empty-icon">📁</div>
@@ -294,7 +294,7 @@
               <small class="clip-error" x-show="item.job_error" x-text="item.job_error"></small>
               <div class="catalog-actions">
                 <button class="btn btn-ghost btn-sm" x-show="item.status === 'complete'" @click="openLocalPreview(item)">Play</button>
-                <button class="btn btn-ghost btn-sm" @click="openDetails(item)">Details</button>
+                <button class="btn btn-ghost btn-sm" @click="openDetails(item, $event.currentTarget)">Details</button>
                 <button class="btn btn-ghost btn-sm" x-show="activeBeat" @click="shortlistClip(item.id)"
                   :disabled="activeBeat?.clips.some(pick => pick.clip_id === item.id)">Shortlist</button>
                 <button class="btn btn-ghost btn-sm" x-show="item.status === 'error'" @click="retryDownload(item.id)">Retry</button>
@@ -341,17 +341,18 @@
   </div>
 
   <template x-if="clipDetails">
-    <div class="modal-overlay" @click.self="clipDetails = null" @keydown.escape.window="clipDetails = null">
-      <div class="modal-box" role="dialog" aria-modal="true" aria-label="Clip details">
+    <dialog class="modal-overlay clip-details-dialog" x-ref="clipDetailsDialog" aria-label="Clip details"
+      @click.self="closeDetails()" @cancel.prevent="closeDetails()" @keydown.tab="trapDetailsTab($event)">
+      <div class="modal-box">
         <div class="modal-header">
           <div class="modal-title" x-text="clipDetails.title"></div>
-          <button class="modal-close" @click="clipDetails = null" aria-label="Close details">✕</button>
+          <button class="modal-close" @click="closeDetails()" aria-label="Close details" autofocus>✕</button>
         </div>
         <div class="modal-body clip-details">
           <div class="catalog-actions">
             <a class="btn btn-ghost btn-sm" x-show="externalURL(clipDetails.source_url)" :href="externalURL(clipDetails.source_url)" target="_blank" rel="noopener noreferrer">Source page</a>
             <a class="btn btn-ghost btn-sm" x-show="externalURL(clipDetails.license_url)" :href="externalURL(clipDetails.license_url)" target="_blank" rel="noopener noreferrer">License terms</a>
-            <button class="btn btn-ghost btn-sm" x-show="clipDetails.status === 'error'" @click="retryDownload(clipDetails.id); clipDetails = null">Retry download</button>
+            <button class="btn btn-ghost btn-sm" x-show="clipDetails.status === 'error'" @click="retryDownload(clipDetails.id); closeDetails()">Retry download</button>
           </div>
           <p x-text="[clipDetails.creator, clipDetails.license || 'License unknown'].filter(Boolean).join(' · ')"></p>
           <label class="field-label" for="clip-tags">Tags</label>
@@ -380,7 +381,7 @@
           <button class="btn btn-primary" @click="saveDetails()">Save details</button>
         </div>
       </div>
-    </div>
+    </dialog>
   </template>
 
   <!-- ── Preview modal ── -->

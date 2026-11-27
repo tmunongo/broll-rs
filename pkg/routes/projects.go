@@ -189,6 +189,15 @@ func (app *App) handleDeleteBeat(w http.ResponseWriter, r *http.Request) {
 
 var errClipRange = errors.New("invalid clip range")
 
+func validClipRange(pick models.BeatClip, duration *float64) bool {
+	if (pick.In != nil && *pick.In < 0) || (pick.Out != nil && *pick.Out <= 0) ||
+		(pick.In != nil && pick.Out != nil && *pick.Out <= *pick.In) {
+		return false
+	}
+	return duration == nil ||
+		((pick.In == nil || *pick.In < *duration) && (pick.Out == nil || *pick.Out <= *duration))
+}
+
 func (app *App) handleBeatClip(w http.ResponseWriter, r *http.Request) {
 	projectID, beatID, clipID := chi.URLParam(r, "project"), chi.URLParam(r, "beat"), chi.URLParam(r, "clip")
 	pick := models.BeatClip{BeatID: beatID, ClipID: clipID}
@@ -203,8 +212,7 @@ func (app *App) handleBeatClip(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pick.Selected, pick.In, pick.Out = input.Selected, input.In, input.Out
-		if (pick.In != nil && *pick.In < 0) || (pick.Out != nil && *pick.Out <= 0) ||
-			(pick.In != nil && pick.Out != nil && *pick.Out <= *pick.In) {
+		if !validClipRange(pick, nil) {
 			projectError(w, errClipRange)
 			return
 		}
@@ -222,7 +230,7 @@ func (app *App) handleBeatClip(w http.ResponseWriter, r *http.Request) {
 		err := tx.First(&clip, "id = ?", clipID).Error
 		switch {
 		case err == nil:
-			if clip.Duration != nil && ((pick.In != nil && *pick.In >= *clip.Duration) || (pick.Out != nil && *pick.Out > *clip.Duration)) {
+			if !validClipRange(pick, clip.Duration) {
 				return errClipRange
 			}
 			if err := addProjectClip(tx, projectID, clipID); err != nil {
@@ -230,8 +238,11 @@ func (app *App) handleBeatClip(w http.ResponseWriter, r *http.Request) {
 			}
 		case errors.Is(err, gorm.ErrRecordNotFound):
 			var candidate models.SearchClip
-			if err := tx.Select("id").First(&candidate, "id = ?", clipID).Error; err != nil {
+			if err := tx.Select("id", "duration").First(&candidate, "id = ?", clipID).Error; err != nil {
 				return err
+			}
+			if !validClipRange(pick, candidate.Duration) {
+				return errClipRange
 			}
 		default:
 			return err
