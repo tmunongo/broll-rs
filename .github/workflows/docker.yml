@@ -11,12 +11,47 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  checks:
+    uses: ./.github/workflows/check.yml
+    permissions:
+      contents: read
+
+  smoke:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        platform: [linux/amd64, linux/arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          tags: broll-smoke
+          load: true
+          cache-from: type=gha
+      - name: Verify dependencies and catalog startup
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker run --rm --platform "$PLATFORM" broll-smoke sh -ec 'test "$(id -u)" -ne 0; yt-dlp --version; ffprobe -version; deno --version'
+          docker run --rm -d --name broll-smoke --platform "$PLATFORM" \
+            -p 127.0.0.1:18000:8000 -e ACCESS_PASSWORD=smoke broll-smoke
+          trap 'docker logs broll-smoke; docker stop broll-smoke' EXIT
+          curl --fail --retry 20 --retry-connrefused --retry-delay 1 -u broll:smoke http://127.0.0.1:18000/api/library
+
   build-and-push-image:
+    needs: smoke
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-      
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

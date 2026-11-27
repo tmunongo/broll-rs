@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"os/exec"
 	"strings"
 
 	"broll-rs/pkg/models"
@@ -15,6 +14,8 @@ import (
 
 type YtInfo struct {
 	ID         string    `json:"id"`
+	Uploader   string    `json:"uploader"`
+	License    *string   `json:"license"`
 	Title      *string   `json:"title"`
 	Duration   *float64  `json:"duration"`
 	Thumbnail  *string   `json:"thumbnail"`
@@ -42,7 +43,9 @@ func YouTubeSearch(ctx context.Context, query string, count int, browserCookies 
 func DoYouTubeSearch(ctx context.Context, query string, count int, browserCookies *string) ([]models.VideoResult, error) {
 	searchTerm := fmt.Sprintf("ytsearch%d:%s", count, query)
 	args := []string{
-		searchTerm,
+		"--ignore-config",
+		"--no-remote-components",
+		"--flat-playlist",
 		"--dump-json",
 		"--no-playlist",
 		"--skip-download",
@@ -52,7 +55,7 @@ func DoYouTubeSearch(ctx context.Context, query string, count int, browserCookie
 		args = append(args, "--cookies-from-browser", *browserCookies)
 	}
 
-	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	cmd := mediaCommand(ctx, "yt-dlp", append(args, "--", searchTerm)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -74,6 +77,7 @@ func DoYouTubeSearch(ctx context.Context, query string, count int, browserCookie
 func ParseYtDlpOutput(stdout string) []models.VideoResult {
 	var results []models.VideoResult
 	scanner := bufio.NewScanner(strings.NewReader(stdout))
+	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -107,7 +111,6 @@ func ParseYtDlpOutput(stdout string) []models.VideoResult {
 
 		prevURL := fmt.Sprintf("https://www.youtube.com/embed/%s", info.ID)
 		dlURL := url
-		license := "YouTube (check individual video license)"
 		source := "youtube"
 
 		results = append(results, models.VideoResult{
@@ -118,7 +121,9 @@ func ParseYtDlpOutput(stdout string) []models.VideoResult {
 			Thumbnail:   thumb,
 			PreviewURL:  &prevURL,
 			DownloadURL: &dlURL,
-			License:     &license,
+			License:     info.License,
+			SourceURL:   url,
+			Creator:     info.Uploader,
 		})
 	}
 

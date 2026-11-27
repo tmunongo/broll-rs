@@ -81,7 +81,8 @@ func TestParseYtDlpOutputIgnoresInvalidJSON(t *testing.T) {
 }
 
 func TestYouTubeSearchHandlesCommandFailureGracefully(t *testing.T) {
-	// Call YouTubeSearch with dummy query; even if command fails, returns slice gracefully
-	res := services.YouTubeSearch(context.Background(), "test", 1, nil)
-	_ = res
+	t.Setenv("PATH", t.TempDir())
+	if _, err := services.DoYouTubeSearch(context.Background(), "test", 1, nil); err == nil {
+		t.Fatal("expected an error when yt-dlp is unavailable")
+	}
 }

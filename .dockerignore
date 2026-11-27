@@ -1,0 +1,14 @@
+.git
+.github
+.agents
+.codex
+.aws
+.env*
+*.db*
+*.sqlite*
+downloads/
+data/
+tmp/
+target/
+broll-rs
+download_error.txt

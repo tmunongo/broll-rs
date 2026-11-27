@@ -19,6 +19,8 @@ type PixabayResponse struct {
 
 type PixabayHit struct {
 	ID           uint64        `json:"id"`
+	PageURL      string        `json:"pageURL"`
+	User         string        `json:"user"`
 	Duration     *float64      `json:"duration"`
 	UserImageURL *string       `json:"userImageURL"`
 	Videos       PixabayVideos `json:"videos"`
@@ -112,7 +114,7 @@ func DoPixabaySearch(ctx context.Context, client *http.Client, searchURL, apiKey
 		}
 
 		title := fmt.Sprintf("%s — Pixabay #%d", Titlecase(query), hit.ID)
-		license := "Pixabay License (free commercial use)"
+		license := "Pixabay Content License"
 		source := "pixabay"
 		prevURL := best.URL
 		dlURL := best.URL
@@ -126,6 +128,9 @@ func DoPixabaySearch(ctx context.Context, client *http.Client, searchURL, apiKey
 			PreviewURL:  &prevURL,
 			DownloadURL: &dlURL,
 			License:     &license,
+			Creator:     hit.User,
+			SourceURL:   hit.PageURL,
+			LicenseURL:  "https://pixabay.com/service/license-summary/",
 			Width:       best.Width,
 			Height:      best.Height,
 		})

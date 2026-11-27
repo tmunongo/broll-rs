@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,6 +16,10 @@ import (
 )
 
 func buildTestApp(t *testing.T) http.Handler {
+	return routes.NewRouter(testApp(t))
+}
+
+func testApp(t *testing.T) *routes.App {
 	dbURL := fmt.Sprintf("file:mem_%s?mode=memory&cache=shared", t.Name())
 	gormDB, err := db.InitDB(dbURL)
 	if err != nil {
@@ -27,7 +29,7 @@ func buildTestApp(t *testing.T) http.Handler {
 	cfg := config.Config{
 		PexelsAPIKey:  "",
 		PixabayAPIKey: "",
-		DownloadsDir:  filepath.Join(os.TempDir(), "broll-test-routes"),
+		DownloadsDir:  t.TempDir(),
 		DatabaseURL:   dbURL,
 		Port:          8000,
 	}
@@ -38,10 +40,11 @@ func buildTestApp(t *testing.T) http.Handler {
 		HTTP:   &http.Client{},
 	}
 
-	return routes.NewRouter(app)
+	return app
 }
 
 func executeRequest(handler http.Handler, req *http.Request) *httptest.ResponseRecorder {
+	req.Host = "localhost"
 	rr := httptest.NewRecorder()
 	handler.ServeHTTP(rr, req)
 	return rr
@@ -242,16 +245,20 @@ func TestDownloadStatusNotFound(t *testing.T) {
 }
 
 func TestStartDownloadCreatesRecord(t *testing.T) {
-	app := buildTestApp(t)
-	body, _ := json.Marshal(models.DownloadRequest{
-		ID:          "vid-abc-123",
-		Title:       "Sample Video",
-		Source:      "pexels",
-		DownloadURL: "https://example.com/video.mp4",
-	})
+	app := testApp(t)
+	url := "https://example.com/video.mp4"
+	license := "Source license"
+	if err := app.DB.Create(&models.SearchClip{VideoResult: models.VideoResult{
+		ID: "vid-abc-123", Title: "Sample Video", Source: "pexels", DownloadURL: &url,
+		License: &license, Creator: "Creator",
+	}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	router := routes.NewRouter(app)
+	body, _ := json.Marshal(models.DownloadRequest{ID: "vid-abc-123"})
 	req, _ := http.NewRequest("POST", "/api/download", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	rr := executeRequest(app, req)
+	rr := executeRequest(router, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rr.Code)
@@ -268,22 +275,26 @@ func TestStartDownloadCreatesRecord(t *testing.T) {
 }
 
 func TestDownloadStatusAfterStart(t *testing.T) {
-	app := buildTestApp(t)
-	body, _ := json.Marshal(models.DownloadRequest{
-		ID:          "vid-status-test",
-		Title:       "Status Test Video",
-		Source:      "archive",
-		DownloadURL: "https://example.com/video.mp4",
-	})
+	app := testApp(t)
+	url := "https://example.com/video.mp4"
+	license := "Source license"
+	if err := app.DB.Create(&models.SearchClip{VideoResult: models.VideoResult{
+		ID: "vid-status-test", Title: "Sample Video", Source: "archive", DownloadURL: &url,
+		License: &license, Creator: "Creator",
+	}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	router := routes.NewRouter(app)
+	body, _ := json.Marshal(models.DownloadRequest{ID: "vid-status-test"})
 	req, _ := http.NewRequest("POST", "/api/download", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	rrPost := executeRequest(app, req)
+	rrPost := executeRequest(router, req)
 	if rrPost.Code != http.StatusOK {
 		t.Fatalf("start download failed with %d", rrPost.Code)
 	}
 
 	reqStatus, _ := http.NewRequest("GET", "/api/download/status/vid-status-test", nil)
-	rrStatus := executeRequest(app, reqStatus)
+	rrStatus := executeRequest(router, reqStatus)
 	if rrStatus.Code != http.StatusOK {
 		t.Fatalf("status request failed with %d", rrStatus.Code)
 	}
@@ -321,12 +332,7 @@ func TestStartDownloadExistingCompleteReturnsExisting(t *testing.T) {
 	}
 	router := routes.NewRouter(app)
 
-	body, _ := json.Marshal(models.DownloadRequest{
-		ID:          "done-vid",
-		Title:       "Done",
-		Source:      "pexels",
-		DownloadURL: "https://example.com/done.mp4",
-	})
+	body, _ := json.Marshal(models.DownloadRequest{ID: "done-vid"})
 	req, _ := http.NewRequest("POST", "/api/download", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := executeRequest(router, req)

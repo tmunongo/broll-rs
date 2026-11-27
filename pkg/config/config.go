@@ -14,6 +14,8 @@ type Config struct {
 	DownloadsDir          string
 	DatabaseURL           string
 	Port                  int
+	BindHost              string
+	AccessPassword        string
 	YouTubeCookiesBrowser *string
 }
 
@@ -38,6 +40,11 @@ func FromEnv() Config {
 		dbURL = "sqlite://library.db"
 	}
 
+	host := os.Getenv("BIND_HOST")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+
 	var ytCookies *string
 	if c := os.Getenv("YOUTUBE_COOKIES_BROWSER"); c != "" {
 		ytCookies = &c
@@ -49,6 +56,8 @@ func FromEnv() Config {
 		DownloadsDir:          downloadsDir,
 		DatabaseURL:           dbURL,
 		Port:                  port,
+		BindHost:              host,
+		AccessPassword:        os.Getenv("ACCESS_PASSWORD"),
 		YouTubeCookiesBrowser: ytCookies,
 	}
 }

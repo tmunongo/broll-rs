@@ -20,3 +20,6 @@ download_error.txt
 broll-rs
 
 tmp/
+*.db-wal
+*.db-shm
+*.db-journal

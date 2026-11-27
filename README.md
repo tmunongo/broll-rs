@@ -1,146 +1,76 @@
 # B-Roll Studio
 
-A fast, local research workbench for finding, previewing, and archiving royalty-free video clips.  
-Search Pexels · Pixabay · Internet Archive · YouTube from one interface.  
-Organise downloads into **projects** — each project gets its own subdirectory.
+A local workbench for finding, collecting, and preparing footage for YouTube edits. Search Pexels, Pixabay, Internet Archive, and YouTube, then organize source clips by project and script beat.
 
----
+## Run locally
 
-## Quick Start (Using Make)
+Install Go 1.27.1 or newer and FFmpeg, including `ffprobe`. For YouTube search and downloads, install `yt-dlp` and Deno. Follow the yt-dlp installation guide for its runtime dependencies.
 
-We provide a `Makefile` for streamlined local development.
-
-```bash
-# Prerequisites
-# 1. Install Go 1.22+ (https://go.dev/dl/)
-# 2. Install ffmpeg & python3 via your OS package manager:
-#    macOS: brew install ffmpeg python3
-#    Debian/Ubuntu: apt install ffmpeg python3
-#    Windows: winget install ffmpeg python3
-
-# Clone & enter directory
-git clone https://github.com/tmunongo/broll-rs.git
-cd broll-rs
-
-# Setup API keys (Pexels, Pixabay)
-cp .env.example .env # Or create a .env file and populate it
-
-# Build & run locally
+```sh
+cp .env.example .env
 make dev
 ```
 
-Open http://localhost:8000
+Open [B-Roll Studio](http://127.0.0.1:8000). Add Pexels and Pixabay API keys to `.env` to enable those sources. The UI shows each provider's search status.
 
----
+## From search to edit
 
-## Setup & Code Quality Checks
+1. Create a project and add one beat for each part of the script that needs footage.
+2. Shortlist search results or saved clips against the active beat. Choose a clip and download it when you want a local copy.
+3. Use the library to play local clips, search titles, tags and notes, edit provenance review status, and reuse footage across projects.
+4. Review the source and license for your intended use, select a clip for each covered beat, and optionally mark in/out points in seconds.
+5. Export the project ZIP. It contains one copy of each selected clip, a shot-list CSV with in/out points and rights review status, and a text credits file. The ZIP contains full source clips. Apply the in/out points in your editor.
 
-To ensure your code meets the quality standards before committing, you can install the pre-commit git hooks:
-```bash
-make install-hooks
-```
-You can also manually run the tests and checks via:
-```bash
-make check   # Runs go vet & gofmt checks
-make test    # Runs go test
-make precommit # Runs both
-```
+Media downloads are shared across projects. Removing a project keeps its media in the library. Existing project assignments and file paths are preserved on startup. Older clips with no recorded license evidence start as **Needs rights review**.
 
----
+## Docker and Raspberry Pi
 
-## Docker & Raspberry Pi (Multi-Arch)
+Compose publishes the app on loopback and requires `ACCESS_PASSWORD` in `.env`. Sign in as `broll`. The app runs as a non-root user and stores SQLite and media in named volumes.
 
-The included `Dockerfile` is optimized to run natively on both `linux/amd64` (Standard PCs) and `linux/arm64` (Raspberry Pi 4/5, Apple Silicon). 
-A GitHub Actions workflow is included (`.github/workflows/docker.yml`) that automatically builds and pushes these multi-arch images to `ghcr.io` whenever a new semantic version tag is pushed (e.g., `v1.0.0`).
-
-### Running via Docker Compose
-```bash
-docker-compose up --build
+```sh
+docker compose up --build
 ```
 
----
+For remote access, keep the loopback binding behind an HTTPS reverse proxy and use an access password. The native server also requires a password when configured with a non-loopback bind address. Use one running instance per catalog and media directory.
 
-## Projects
+### Upgrade an older Compose installation
 
-Projects are named collections. When you click **Save** on any clip, a modal  
-asks which project to assign it to (or none). The file lands in:
+The old Compose file used `./library.db` and `./downloads` on the host. Stop the previous instance and back up these files before copying them into the new volumes. For a custom SQLite database name or downloads path, substitute your existing paths.
 
-```
-downloads/                     ← no project
-downloads/my-documentary/      ← project "My Documentary"
-downloads/ocean-b-roll/        ← project "Ocean B-Roll"
-```
-
-Slugs are auto-generated from the project name (lowercase, hyphenated).  
-The left sidebar lets you filter the library by project.
-
----
-
-## Environment Variables
-
-| Variable         | Default              | Description              |
-|------------------|----------------------|--------------------------|
-| `PEXELS_API_KEY` | _(empty)_            | Pexels API key           |
-| `PIXABAY_API_KEY`| _(empty)_            | Pixabay API key          |
-| `DATABASE_URL`   | `sqlite://library.db`| SQLite path              |
-| `DOWNLOADS_DIR`  | `./downloads`        | Root downloads directory |
-| `PORT`           | `8000`               | Listening port           |
-
-API keys from pexels.com/api and pixabay.com/api/docs (both free, unlimited).
-
----
-
-## API
-
-```
-GET  /api/search?q=...&sources=pexels,pixabay,archive,youtube
-POST /api/download                  { id, title, source, download_url, project_id? }
-GET  /api/download/status/:id
-GET  /api/library?project_id=...
-DELETE /api/library/:id
-PATCH  /api/library/:id/tags        { tags: "..." }
-GET  /api/library/file/:id
-GET  /api/projects
-POST /api/projects                  { name: "..." }
-DELETE /api/projects/:id
+```sh
+docker compose stop
+docker compose build
+docker compose run --rm --no-deps --user root \
+  --volume "$PWD/library.db:/legacy/library.db:ro" \
+  --volume "$PWD/downloads:/legacy/downloads:ro" \
+  broll sh -eu -c '
+    test ! -e /app/data/library.db
+    cp /legacy/library.db /app/data/library.db
+    cp -a /legacy/downloads/. /app/downloads/
+    chown -R broll:broll /app/data /app/downloads
+  '
+docker compose up -d
 ```
 
----
+If SQLite created a separate WAL file, checkpoint the database before copying it so the backup includes its latest writes. Keep the old files until you have checked the migrated library.
 
-## Architecture
+## Configuration
 
-```
-Browser (Alpine.js)
-    │
-    ▼
-Go Server (chi + GORM — single binary)
-    ├── GET /api/search ──→  Parallel goroutines across:
-    │                          net/http → Pexels API
-    │                          net/http → Pixabay API
-    │                          net/http → Archive.org
-    │                          exec.Command → yt-dlp --dump-json
-    │
-    ├── POST /api/download ──→  goroutine (non-blocking)
-    │                              └── yt-dlp subprocess  (YouTube)
-    │                              └── net/http stream    (others)
-    │                              └── writes to downloads/{project_slug}/
-    │
-    ├── /api/library ──→  SQLite via GORM
-    └── /api/projects ──→  SQLite via GORM
-```
+| Variable | Native default | Purpose |
+|---|---|---|
+| `PEXELS_API_KEY` | Empty | Enables Pexels search |
+| `PIXABAY_API_KEY` | Empty | Enables Pixabay search |
+| `DATABASE_URL` | `sqlite://library.db` | SQLite database path |
+| `DOWNLOADS_DIR` | `downloads` | Local media directory |
+| `BIND_HOST` | `127.0.0.1` | HTTP bind address |
+| `PORT` | `8000` | HTTP port |
+| `ACCESS_PASSWORD` | Empty | HTTP Basic authentication password for user `broll` |
+| `YOUTUBE_COOKIES_BROWSER` | Empty | Optional local browser profile used by yt-dlp |
 
----
+The app keeps its own scripts local so you can use the library offline. Search, remote thumbnails, and remote previews still use their providers.
 
-## Source Structure
+## Development and releases
 
-```
-├── main.go                 Server entry point
-├── pkg/
-│   ├── config/             Env var configuration
-│   ├── db/                 GORM SQLite initialization & migrations
-│   ├── models/             Data models & slugify utility
-│   ├── routes/             HTTP router (Chi) & API endpoints
-│   └── services/           Pexels, Pixabay, Archive, YouTube, Downloader
-templates/
-└── index.html              Embedded at compile time (go:embed)
-```
+Run `make precommit` for Go checks and tests. Run `node --check templates/app.js` to check frontend syntax. The release workflow runs checks and container startup smoke tests for Linux AMD64 and ARM64 before publishing a versioned image to GHCR.
+
+`GET /api/search` supports SSE with `stream=true`. The stream emits `provider`, `results`, and `done` events. `POST /api/download` accepts a search result's `id` and an optional `project_id`. The server resolves the media destination from its catalog.

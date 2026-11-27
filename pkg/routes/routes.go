@@ -3,6 +3,7 @@ package routes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type App struct {
@@ -31,12 +33,28 @@ type App struct {
 func NewRouter(app *App) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Logger)
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
 	r.Use(middleware.Recoverer)
+	r.Use(app.requireLocalAccess)
+	r.Use(http.NewCrossOriginProtection().Handler)
 
 	// Static / UI
 	r.Get("/", app.handleIndex)
 	r.Get("/app.css", app.handleAppCSS)
 	r.Get("/app.js", app.handleAppJS)
+	r.Get("/alpine-3.13.3.min.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		_, _ = w.Write([]byte(templates.AlpineJS))
+	})
 
 	// API
 	r.Route("/api", func(r chi.Router) {
@@ -49,6 +67,16 @@ func NewRouter(app *App) http.Handler {
 		r.Get("/library", app.handleListLibrary)
 		r.Delete("/library/{id}", app.handleDeleteLibrary)
 		r.Patch("/library/{id}/tags", app.handleUpdateTags)
+		r.Patch("/library/{id}", app.handleClipDetails)
+		r.Put("/projects/{project}/clips/{clip}", app.handleProjectClip)
+		r.Delete("/projects/{project}/clips/{clip}", app.handleProjectClip)
+		r.Get("/projects/{project}/beats", app.handleListBeats)
+		r.Post("/projects/{project}/beats", app.handleCreateBeat)
+		r.Put("/projects/{project}/beats/{beat}", app.handleEditBeat)
+		r.Delete("/projects/{project}/beats/{beat}", app.handleDeleteBeat)
+		r.Put("/projects/{project}/beats/{beat}/clips/{clip}", app.handleBeatClip)
+		r.Delete("/projects/{project}/beats/{beat}/clips/{clip}", app.handleBeatClip)
+		r.Get("/projects/{project}/export", app.handleExport)
 		r.Get("/library/file/{id}", app.handleServeFile)
 
 		r.Get("/projects", app.handleListProjects)
@@ -87,87 +115,42 @@ func (app *App) handleAppJS(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(templates.AppJS))
 }
 
-const searchTimeout = 15 * time.Second
-const youtubeSearchTimeout = 45 * time.Second
-
 type searchBatch struct {
 	source  string
+	status  string
 	results []models.VideoResult
 }
 
 func (app *App) handleSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	sources := r.URL.Query().Get("sources")
-	if sources == "" {
-		sources = "pexels,pixabay,archive,youtube"
+	if q == "" || len(q) > 300 {
+		jsonError(w, http.StatusBadRequest, "Enter a search query of up to 300 bytes")
+		return
+	}
+	sources := []string{"pexels", "pixabay", "archive", "youtube"}
+	if r.URL.Query().Has("sources") {
+		sources = strings.Split(r.URL.Query().Get("sources"), ",")
 	}
 
 	start := time.Now()
 	batchChan := make(chan searchBatch, 4)
 	var wg sync.WaitGroup
-
-	if strings.Contains(sources, "pexels") {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			t := time.Now()
-			ctx, cancel := context.WithTimeout(r.Context(), searchTimeout)
-			defer cancel()
-			res := services.PexelsSearch(ctx, app.HTTP, app.Config.PexelsAPIKey, q, 8)
-			log.Printf("[search] pexels: %d results in %s", len(res), time.Since(t).Round(time.Millisecond))
-			select {
-			case <-r.Context().Done():
-			case batchChan <- searchBatch{source: "pexels", results: res}:
+	seen := make(map[string]bool)
+	for _, source := range sources {
+		source = strings.TrimSpace(source)
+		if seen[source] || (source != "pexels" && source != "pixabay" && source != "archive" && source != "youtube") {
+			continue
+		}
+		seen[source] = true
+		wg.Go(func() {
+			timeout := 15 * time.Second
+			if source == "youtube" {
+				timeout = 45 * time.Second
 			}
-		}()
-	}
-
-	if strings.Contains(sources, "pixabay") {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			t := time.Now()
-			ctx, cancel := context.WithTimeout(r.Context(), searchTimeout)
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
 			defer cancel()
-			res := services.PixabaySearch(ctx, app.HTTP, app.Config.PixabayAPIKey, q, 8)
-			log.Printf("[search] pixabay: %d results in %s", len(res), time.Since(t).Round(time.Millisecond))
-			select {
-			case <-r.Context().Done():
-			case batchChan <- searchBatch{source: "pixabay", results: res}:
-			}
-		}()
-	}
-
-	if strings.Contains(sources, "archive") {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			t := time.Now()
-			ctx, cancel := context.WithTimeout(r.Context(), searchTimeout)
-			defer cancel()
-			res := services.ArchiveSearch(ctx, app.HTTP, q, 6)
-			log.Printf("[search] archive: %d results in %s", len(res), time.Since(t).Round(time.Millisecond))
-			select {
-			case <-r.Context().Done():
-			case batchChan <- searchBatch{source: "archive", results: res}:
-			}
-		}()
-	}
-
-	if strings.Contains(sources, "youtube") {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			t := time.Now()
-			ctx, cancel := context.WithTimeout(r.Context(), youtubeSearchTimeout)
-			defer cancel()
-			res := services.YouTubeSearch(ctx, q, 4, app.Config.YouTubeCookiesBrowser)
-			log.Printf("[search] youtube: %d results in %s", len(res), time.Since(t).Round(time.Millisecond))
-			select {
-			case <-r.Context().Done():
-			case batchChan <- searchBatch{source: "youtube", results: res}:
-			}
-		}()
+			batchChan <- app.searchProvider(ctx, source, q)
+		})
 	}
 
 	go func() {
@@ -185,6 +168,7 @@ func (app *App) handleSearch(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
 
 		totalResults := 0
@@ -199,6 +183,15 @@ func (app *App) handleSearch(w http.ResponseWriter, r *http.Request) {
 					flusher.Flush()
 					return
 				}
+				if err := app.saveSearchBatch(batch); err != nil {
+					log.Printf("Store search results: %v", err)
+					batch.status, batch.results = "failed", nil
+				}
+				status, _ := json.Marshal(map[string]string{"source": batch.source, "status": batch.status})
+				if _, err := fmt.Fprintf(w, "event: provider\ndata: %s\n\n", status); err != nil {
+					return
+				}
+				flusher.Flush()
 				totalResults += len(batch.results)
 				if len(batch.results) > 0 {
 					data, err := json.Marshal(batch.results)
@@ -213,10 +206,47 @@ func (app *App) handleSearch(w http.ResponseWriter, r *http.Request) {
 
 	combined := []models.VideoResult{}
 	for batch := range batchChan {
+		if err := app.saveSearchBatch(batch); err != nil {
+			jsonError(w, http.StatusInternalServerError, "Could not store search results")
+			return
+		}
 		combined = append(combined, batch.results...)
 	}
 	log.Printf("[search] total: %d results in %s", len(combined), time.Since(start).Round(time.Millisecond))
 	jsonResponse(w, http.StatusOK, combined)
+}
+
+func (app *App) searchProvider(ctx context.Context, source, q string) searchBatch {
+	batch := searchBatch{source: source, status: "ready"}
+	var err error
+	switch source {
+	case "pexels":
+		if app.Config.PexelsAPIKey == "" {
+			batch.status = "unconfigured"
+			return batch
+		}
+		batch.results, err = services.DoPexelsSearch(ctx, app.HTTP, "https://api.pexels.com/videos/search", app.Config.PexelsAPIKey, q, 8)
+	case "pixabay":
+		if app.Config.PixabayAPIKey == "" {
+			batch.status = "unconfigured"
+			return batch
+		}
+		batch.results, err = services.DoPixabaySearch(ctx, app.HTTP, "https://pixabay.com/api/videos/", app.Config.PixabayAPIKey, q, 8)
+	case "archive":
+		batch.results, err = services.DoArchiveSearch(ctx, app.HTTP, services.ArchiveSearchURL, q, 6)
+	case "youtube":
+		batch.results, err = services.DoYouTubeSearch(ctx, q, 4, app.Config.YouTubeCookiesBrowser)
+	}
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		batch.status = "timed out"
+	case err != nil:
+		log.Printf("Search %s: %T", source, err)
+		batch.status = "failed"
+	case len(batch.results) == 0:
+		batch.status = "no matches"
+	}
+	return batch
 }
 
 func (app *App) getLibraryVideoByID(id string) (*models.LibraryVideo, error) {
@@ -232,104 +262,121 @@ func (app *App) getLibraryVideoByID(id string) (*models.LibraryVideo, error) {
 	return &rec, nil
 }
 
+func (app *App) saveSearchBatch(batch searchBatch) error {
+	if len(batch.results) == 0 {
+		return nil
+	}
+	clips := make([]models.SearchClip, 0, len(batch.results))
+	for _, result := range batch.results {
+		clips = append(clips, models.SearchClip{VideoResult: result})
+	}
+	return app.DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&clips).Error
+}
+
 func (app *App) handleStartDownload(w http.ResponseWriter, r *http.Request) {
 	var req models.DownloadRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, http.StatusBadRequest, "Invalid request body")
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || req.ID == "" || len(req.ID) > 220 {
+		jsonError(w, http.StatusBadRequest, "Expected a clip ID and optional project ID")
 		return
 	}
 
-	existing, _ := app.getLibraryVideoByID(req.ID)
-	if existing != nil && existing.Status == "complete" {
-		jsonResponse(w, http.StatusOK, existing)
+	err := app.DB.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var clip models.LibraryVideo
+		err := tx.First(&clip, "id = ?", req.ID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			var candidate models.SearchClip
+			if err := tx.First(&candidate, "id = ?", req.ID).Error; err != nil {
+				return err
+			}
+			if candidate.DownloadURL == nil || *candidate.DownloadURL == "" {
+				return errNoDownload
+			}
+			clip = models.LibraryVideo{
+				ID: candidate.ID, Title: candidate.Title, Source: candidate.Source,
+				Thumbnail: candidate.Thumbnail, Duration: candidate.Duration, OriginalURL: candidate.DownloadURL,
+				SourceURL: candidate.SourceURL, Creator: candidate.Creator, License: candidate.License,
+				LicenseURL: candidate.LicenseURL, Status: "pending",
+				CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			}
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&clip).Error; err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		if req.ProjectID != nil && *req.ProjectID != "" {
+			return addProjectClip(tx, *req.ProjectID, req.ID)
+		}
+		return nil
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			jsonError(w, http.StatusNotFound, "Clip or project not found")
+		case errors.Is(err, errNoDownload):
+			jsonError(w, http.StatusUnprocessableEntity, "This result has no downloadable media")
+		default:
+			log.Printf("Queue download: %v", err)
+			jsonError(w, http.StatusInternalServerError, "Could not queue download")
+		}
 		return
-	}
-
-	now := time.Now().UTC().Format(time.RFC3339)
-
-	if existing != nil {
-		app.DB.Model(&models.LibraryVideo{}).
-			Where("id = ?", req.ID).
-			Updates(map[string]interface{}{
-				"status":     "pending",
-				"project_id": req.ProjectID,
-			})
-	} else {
-		newVid := models.LibraryVideo{
-			ID:          req.ID,
-			Title:       req.Title,
-			Source:      req.Source,
-			Thumbnail:   req.Thumbnail,
-			OriginalURL: &req.DownloadURL,
-			Duration:    req.Duration,
-			Status:      "pending",
-			ProjectID:   req.ProjectID,
-			CreatedAt:   now,
-		}
-		if err := app.DB.Create(&newVid).Error; err != nil {
-			jsonError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
 	}
 
 	record, err := app.getLibraryVideoByID(req.ID)
 	if err != nil {
-		jsonError(w, http.StatusInternalServerError, "Failed to retrieve record")
+		jsonError(w, http.StatusInternalServerError, "Could not load download")
 		return
 	}
-
-	go services.RunDownload(app.DB, app.Config, app.HTTP, req)
-
 	jsonResponse(w, http.StatusOK, record)
+}
+
+var errNoDownload = errors.New("no downloadable media")
+
+func addProjectClip(tx *gorm.DB, projectID, clipID string) error {
+	var project models.Project
+	if err := tx.First(&project, "id = ?", projectID).Error; err != nil {
+		return err
+	}
+	return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.ProjectClip{ProjectID: projectID, ClipID: clipID}).Error
 }
 
 func (app *App) handleDownloadRetry(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	record, err := app.getLibraryVideoByID(id)
 	if err != nil {
-		jsonError(w, http.StatusNotFound, fmt.Sprintf("No record for id=%s", id))
+		jsonError(w, http.StatusNotFound, "Download not found")
 		return
 	}
-
-	if record.Status != "error" {
-		jsonError(w, http.StatusBadRequest, fmt.Sprintf("Can only retry failed downloads (current status: %s)", record.Status))
-		return
+	updates := map[string]any{"status": "pending", "job_error": ""}
+	var candidate models.SearchClip
+	if err := app.DB.First(&candidate, "id = ?", id).Error; err == nil && candidate.DownloadURL != nil {
+		record.OriginalURL = candidate.DownloadURL
+		updates["original_url"] = candidate.DownloadURL
 	}
-
 	if record.OriginalURL == nil || *record.OriginalURL == "" {
-		jsonError(w, http.StatusBadRequest, "No original URL stored — cannot retry")
+		jsonError(w, http.StatusBadRequest, "Search for this clip again to recover its source")
 		return
 	}
-
-	app.DB.Model(&models.LibraryVideo{}).
-		Where("id = ?", id).
-		Update("status", "pending")
-
-	updated, err := app.getLibraryVideoByID(id)
-	if err != nil {
-		jsonError(w, http.StatusInternalServerError, "Failed to retrieve updated record")
+	res := app.DB.Model(&models.LibraryVideo{}).Where("id = ? AND status = ?", id, "error").Updates(updates)
+	if res.Error != nil {
+		jsonError(w, http.StatusInternalServerError, "Could not queue retry")
 		return
 	}
-
-	req := models.DownloadRequest{
-		ID:          record.ID,
-		Title:       record.Title,
-		Source:      record.Source,
-		DownloadURL: *record.OriginalURL,
-		Thumbnail:   record.Thumbnail,
-		Duration:    record.Duration,
-		ProjectID:   record.ProjectID,
+	if res.RowsAffected == 0 {
+		jsonError(w, http.StatusBadRequest, "Only failed downloads can be retried")
+		return
 	}
-
-	go services.RunDownload(app.DB, app.Config, app.HTTP, req)
-
-	jsonResponse(w, http.StatusOK, updated)
+	record.Status, record.JobError = "pending", ""
+	jsonResponse(w, http.StatusOK, record)
 }
 
 func (app *App) handleDownloadStatus(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var vid models.LibraryVideo
-	err := app.DB.Select("id, status, filepath").Where("id = ?", id).First(&vid).Error
+	err := app.DB.Select("id, status, job_error").Where("id = ?", id).First(&vid).Error
 	if err != nil {
 		jsonError(w, http.StatusNotFound, fmt.Sprintf("No download record for id=%s", id))
 		return
@@ -338,7 +385,7 @@ func (app *App) handleDownloadStatus(w http.ResponseWriter, r *http.Request) {
 	resp := models.StatusResponse{
 		ID:       vid.ID,
 		Status:   vid.Status,
-		Filepath: vid.Filepath,
+		JobError: vid.JobError,
 	}
 	jsonResponse(w, http.StatusOK, resp)
 }
@@ -352,7 +399,7 @@ func (app *App) handleListLibrary(w http.ResponseWriter, r *http.Request) {
 		Joins("LEFT JOIN projects p ON v.project_id = p.id")
 
 	if projectID != "" {
-		query = query.Where("v.project_id = ?", projectID)
+		query = query.Where("v.project_id = ? OR EXISTS (SELECT 1 FROM project_clips WHERE clip_id = v.id AND project_id = ?)", projectID, projectID)
 	}
 
 	if err := query.Order("v.created_at DESC").Scan(&videos).Error; err != nil {
@@ -364,30 +411,71 @@ func (app *App) handleListLibrary(w http.ResponseWriter, r *http.Request) {
 		videos = []models.LibraryVideo{}
 	}
 
+	var memberships []models.ProjectClip
+	if err := app.DB.Find(&memberships).Error; err != nil {
+		jsonError(w, http.StatusInternalServerError, "Could not load project membership")
+		return
+	}
+	byClip := make(map[string][]string)
+	for _, member := range memberships {
+		byClip[member.ClipID] = append(byClip[member.ClipID], member.ProjectID)
+	}
+	for i := range videos {
+		videos[i].ProjectIDs = byClip[videos[i].ID]
+	}
 	jsonResponse(w, http.StatusOK, videos)
 }
 
 func (app *App) handleDeleteLibrary(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var vid models.LibraryVideo
-	if err := app.DB.Where("id = ?", id).First(&vid).Error; err != nil {
-		jsonError(w, http.StatusNotFound, fmt.Sprintf("id=%s", id))
+	if err := app.DB.First(&vid, "id = ?", id).Error; err != nil {
+		jsonError(w, http.StatusNotFound, "Clip not found")
 		return
 	}
-
-	if vid.Filepath != nil && *vid.Filepath != "" {
-		if _, err := os.Stat(*vid.Filepath); err == nil {
-			os.Remove(*vid.Filepath)
+	if vid.Status == "downloading" || vid.Status == "pending" {
+		jsonError(w, http.StatusConflict, "Wait for the download to finish")
+		return
+	}
+	err := app.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(&models.ProjectClip{}, "clip_id = ?", id).Error; err != nil {
+			return err
 		}
-	}
-
-	if err := app.DB.Delete(&vid).Error; err != nil {
-		jsonError(w, http.StatusInternalServerError, err.Error())
+		if err := tx.Delete(&models.BeatClip{}, "clip_id = ?", id).Error; err != nil {
+			return err
+		}
+		res := tx.Delete(&models.LibraryVideo{}, "id = ? AND status = ?", id, vid.Status)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return errActiveDownload
+		}
+		if vid.Filepath != nil {
+			root, relative, err := app.openMediaRoot(*vid.Filepath)
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			if err := root.Remove(relative); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, errActiveDownload) {
+		jsonError(w, http.StatusConflict, "The download state changed. Refresh and retry.")
 		return
 	}
-
+	if err != nil {
+		log.Printf("Delete clip: %v", err)
+		jsonError(w, http.StatusInternalServerError, "Could not remove clip")
+		return
+	}
 	jsonResponse(w, http.StatusOK, map[string]string{"deleted": id})
 }
+
+var errActiveDownload = errors.New("active download")
 
 func (app *App) handleUpdateTags(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
@@ -413,24 +501,64 @@ func (app *App) handleUpdateTags(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, map[string]string{"id": id, "tags": body.Tags})
 }
 
+func (app *App) openMediaRoot(path string) (*os.Root, string, error) {
+	absoluteRoot, err := filepath.Abs(app.Config.DownloadsDir)
+	if err != nil {
+		return nil, "", err
+	}
+	absolutePath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, "", err
+	}
+	relative, err := filepath.Rel(absoluteRoot, absolutePath)
+	if err != nil || !filepath.IsLocal(relative) || relative == "." {
+		return nil, "", errors.New("invalid media location")
+	}
+	root, err := os.OpenRoot(absoluteRoot)
+	return root, relative, err
+}
+
+func (app *App) openClipFile(clip models.LibraryVideo) (*os.File, error) {
+	if clip.Status != "complete" || clip.Filepath == nil {
+		return nil, os.ErrNotExist
+	}
+	root, relative, err := app.openMediaRoot(*clip.Filepath)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.Open(relative)
+}
+
 func (app *App) handleServeFile(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
 	var vid models.LibraryVideo
-	if err := app.DB.Where("id = ?", id).First(&vid).Error; err != nil || vid.Filepath == nil || *vid.Filepath == "" {
-		jsonError(w, http.StatusNotFound, "File not found")
+	if err := app.DB.First(&vid, "id = ?", chi.URLParam(r, "id")).Error; err != nil {
+		jsonError(w, http.StatusNotFound, "Clip not found")
 		return
 	}
-
-	fp := *vid.Filepath
-	if _, err := os.Stat(fp); os.IsNotExist(err) {
-		jsonError(w, http.StatusNotFound, "File missing from disk")
+	file, err := app.openClipFile(vid)
+	if err != nil {
+		jsonError(w, http.StatusNotFound, "Media file unavailable")
 		return
 	}
-
-	filename := filepath.Base(fp)
-	w.Header().Set("Content-Type", "video/mp4")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
-	http.ServeFile(w, r, fp)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		jsonError(w, http.StatusNotFound, "Media file unavailable")
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	switch strings.ToLower(filepath.Ext(info.Name())) {
+	case ".mp4", ".m4v":
+		w.Header().Set("Content-Type", "video/mp4")
+	case ".webm":
+		w.Header().Set("Content-Type", "video/webm")
+	case ".mov":
+		w.Header().Set("Content-Type", "video/quicktime")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
 }
 
 func (app *App) handleListProjects(w http.ResponseWriter, r *http.Request) {
@@ -488,13 +616,33 @@ func (app *App) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 
 func (app *App) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	res := app.DB.Delete(&models.Project{}, "id = ?", id)
-	if res.Error != nil {
-		jsonError(w, http.StatusInternalServerError, res.Error.Error())
+	err := app.DB.Transaction(func(tx *gorm.DB) error {
+		res := tx.Delete(&models.Project{}, "id = ?", id)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		if err := tx.Model(&models.LibraryVideo{}).Where("project_id = ?", id).Update("project_id", nil).Error; err != nil {
+			return err
+		}
+		if err := tx.Delete(&models.ProjectClip{}, "project_id = ?", id).Error; err != nil {
+			return err
+		}
+		beats := tx.Model(&models.Beat{}).Select("id").Where("project_id = ?", id)
+		if err := tx.Delete(&models.BeatClip{}, "beat_id IN (?)", beats).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&models.Beat{}, "project_id = ?", id).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		jsonError(w, http.StatusNotFound, "Project not found")
 		return
 	}
-	if res.RowsAffected == 0 {
-		jsonError(w, http.StatusNotFound, fmt.Sprintf("Project id=%s", id))
+	if err != nil {
+		log.Printf("Delete project: %v", err)
+		jsonError(w, http.StatusInternalServerError, "Could not delete project")
 		return
 	}
 	jsonResponse(w, http.StatusOK, map[string]string{"deleted": id})

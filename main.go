@@ -1,15 +1,21 @@
 package main
 
 import (
-	"fmt"
+	"context"
+	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
 	"time"
 
 	"broll-rs/pkg/config"
 	"broll-rs/pkg/db"
 	"broll-rs/pkg/routes"
+	"broll-rs/pkg/services"
 )
 
 type customTransport struct {
@@ -17,12 +23,16 @@ type customTransport struct {
 }
 
 func (c *customTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
 	req.Header.Set("User-Agent", "broll-harness/1.0")
 	return c.transport.RoundTrip(req)
 }
 
 func main() {
 	cfg := config.FromEnv()
+	if cfg.AccessPassword == "" && cfg.BindHost != "localhost" && !net.ParseIP(cfg.BindHost).IsLoopback() {
+		log.Fatal("ACCESS_PASSWORD is required for a non-loopback BIND_HOST")
+	}
 	log.Printf("Downloads dir: %s", cfg.DownloadsDir)
 
 	if err := os.MkdirAll(cfg.DownloadsDir, 0755); err != nil {
@@ -50,10 +60,25 @@ func main() {
 
 	router := routes.NewRouter(app)
 
-	addr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
+	addr := net.JoinHostPort(cfg.BindHost, strconv.Itoa(cfg.Port))
 	log.Printf("Listening on http://%s", addr)
 
-	if err := http.ListenAndServe(addr, router); err != nil {
+	server := &http.Server{Addr: addr, Handler: router, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		services.RunDownloads(ctx, gormDB, cfg)
+	}()
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdown)
+	}()
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("HTTP server failed: %v", err)
 	}
+	<-workerDone
 }

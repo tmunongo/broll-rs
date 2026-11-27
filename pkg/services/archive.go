@@ -29,6 +29,8 @@ type ArchiveInner struct {
 type ArchiveDoc struct {
 	Identifier string          `json:"identifier"`
 	Title      json.RawMessage `json:"title"`
+	Creator    json.RawMessage `json:"creator"`
+	LicenseURL json.RawMessage `json:"licenseurl"`
 	Runtime    json.RawMessage `json:"runtime"`
 }
 
@@ -52,6 +54,8 @@ func DoArchiveSearch(ctx context.Context, client *http.Client, searchURL, query 
 	q.Add("fl[]", "identifier")
 	q.Add("fl[]", "title")
 	q.Add("fl[]", "runtime")
+	q.Add("fl[]", "creator")
+	q.Add("fl[]", "licenseurl")
 	q.Set("rows", strconv.Itoa(rows))
 	q.Set("output", "json")
 	q.Add("sort[]", "downloads desc")
@@ -86,7 +90,12 @@ func DoArchiveSearch(ctx context.Context, client *http.Client, searchURL, query 
 		thumb := fmt.Sprintf("%s/services/img/%s", ArchiveBaseURL, id)
 		prev := fmt.Sprintf("%s/embed/%s", ArchiveBaseURL, id)
 		dl := fmt.Sprintf("%s/download/%s", ArchiveBaseURL, id)
-		license := "Public Domain / Open License"
+		licenseURL := parseArchiveTitle(doc.LicenseURL, "")
+		var license *string
+		if licenseURL != "" {
+			reported := "License reported by uploader"
+			license = &reported
+		}
 		source := "archive"
 
 		results = append(results, models.VideoResult{
@@ -97,7 +106,10 @@ func DoArchiveSearch(ctx context.Context, client *http.Client, searchURL, query 
 			Thumbnail:   &thumb,
 			PreviewURL:  &prev,
 			DownloadURL: &dl,
-			License:     &license,
+			License:     license,
+			SourceURL:   fmt.Sprintf("%s/details/%s", ArchiveBaseURL, url.PathEscape(id)),
+			Creator:     parseArchiveTitle(doc.Creator, ""),
+			LicenseURL:  licenseURL,
 		})
 	}
 

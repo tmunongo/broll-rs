@@ -19,6 +19,7 @@ type PexelsResponse struct {
 
 type PexelsVideo struct {
 	ID            uint64          `json:"id"`
+	URL           string          `json:"url"`
 	Duration      *float64        `json:"duration"`
 	User          *PexelsUser     `json:"user"`
 	VideoFiles    []PexelsFile    `json:"video_files"`
@@ -130,7 +131,7 @@ func DoPexelsSearch(ctx context.Context, client *http.Client, searchURL, apiKey,
 
 		title := fmt.Sprintf("%s — %s", author, query)
 		source := "pexels"
-		cc0 := "CC0"
+		license := "Pexels License"
 
 		var prevURL, dlURL *string
 		if best.Link != "" {
@@ -147,7 +148,10 @@ func DoPexelsSearch(ctx context.Context, client *http.Client, searchURL, apiKey,
 			Thumbnail:   thumb,
 			PreviewURL:  prevURL,
 			DownloadURL: dlURL,
-			License:     &cc0,
+			License:     &license,
+			Creator:     author,
+			SourceURL:   v.URL,
+			LicenseURL:  "https://www.pexels.com/license/",
 			Width:       best.Width,
 			Height:      best.Height,
 		})

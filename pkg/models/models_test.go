@@ -128,7 +128,7 @@ func TestDownloadRequestDeserializes(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &req); err != nil {
 		t.Fatalf("failed to unmarshal DownloadRequest: %v", err)
 	}
-	if req.ID != "vid1" || req.Source != "pexels" || req.ProjectID != nil {
+	if req.ID != "vid1" || req.ProjectID != nil {
 		t.Errorf("unexpected DownloadRequest content: %+v", req)
 	}
 }
@@ -167,11 +167,9 @@ func TestLibraryParamsOptionalProject(t *testing.T) {
 }
 
 func TestStatusResponseSerializes(t *testing.T) {
-	fp := "/downloads/id1.mp4"
 	s := models.StatusResponse{
-		ID:       "id1",
-		Status:   "complete",
-		Filepath: &fp,
+		ID:     "id1",
+		Status: "complete",
 	}
 	data, err := json.Marshal(s)
 	if err != nil {

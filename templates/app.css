@@ -1,3 +1,5 @@
+[x-cloak] { display: none !important; }
+
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
@@ -530,7 +532,8 @@ header {
 /* ── Responsive ── */
 @media (max-width: 1000px) {
   .main-grid { grid-template-columns: 1fr 280px; }
-  .projects-panel { display: none; }
+  .projects-panel { grid-column: 1 / -1; border-right: 0; border-bottom: 1px solid var(--border); padding: 12px 0; }
+  .project-list { flex-direction: row; flex-wrap: wrap; }
 }
 @media (max-width: 680px) {
   .app { padding: 0 24px; }
@@ -539,3 +542,51 @@ header {
   .results-panel { border-right: none; padding: 20px 0; }
   .library-scroll { max-height: 280px; }
 }
+
+.source-toggle small { color: var(--text-dim); }
+.source-toggle { font-family: inherit; }
+.project-name {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: inherit;
+  cursor: pointer;
+}
+.beats-panel { padding-bottom: 18px; margin-bottom: 18px; border-bottom: 1px solid var(--border); }
+.beat-add, .catalog-actions, .beat-heading, .beat-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.beat-add .catalog-field, .beat-add .field-select { flex: 1; }
+.catalog-field {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+.catalog-field:focus { outline: 1px solid var(--amber); }
+.library-search { width: 100%; margin-bottom: 8px; }
+.beat-tabs { margin-top: 10px; }
+.beat-tab { max-width: 100%; white-space: normal; text-align: left; }
+.beat-tab small, .beat-clip small, .clip-error { display: block; color: var(--text-dim); }
+.beat-active { border-color: var(--amber); color: var(--amber); }
+.active-beat { margin-top: 12px; }
+.beat-heading strong { flex: 1; }
+.beat-clip { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
+.beat-clip .catalog-actions, .range-form, .lib-info .catalog-actions { margin-top: 6px; }
+.range-form label { font-size: 11px; }
+.range-form .catalog-field { width: 93px; }
+.clip-details { display: grid; gap: 8px; }
+.clip-details p { margin: 0; color: var(--text-dim); }
+.review-box { display: flex; gap: 8px; align-items: center; }
+.btn, .card-btn { text-decoration: none; }
+.card-btn:disabled, .btn:disabled { cursor: default; opacity: .5; }
+.lib-item { align-items: flex-start; }
+.lib-info { min-width: 0; }

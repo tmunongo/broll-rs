@@ -4,16 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>B-Roll Studio</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=JetBrains+Mono:wght@300;400;500&family=Fraunces:ital,opsz,wght@0,9..144,300;0,9..144,400;1,9..144,300&display=swap" rel="stylesheet" />
   <script src="/app.js" defer></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/alpinejs/3.13.3/cdn.min.js" defer></script>
+  <script src="/alpine-3.13.3.min.js" defer></script>
   <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
 
-<div class="app" x-data="brollApp()" x-init="init()">
+<div class="app" x-data="brollApp()">
 
   <!-- Header -->
   <header>
@@ -36,13 +33,15 @@
         </svg>
         <input
           type="text"
+          aria-label="Search footage"
+          maxlength="300"
           x-model="query"
           placeholder="volcano eruption, city timelapse, ocean waves..."
           @keydown.enter="doSearch()"
           @keydown.escape="clearSearch()"
         />
       </div>
-      <button class="btn btn-primary" @click="doSearch()" :disabled="loading || !query.trim()">
+      <button class="btn btn-primary" @click="doSearch()" :disabled="!query.trim() || !sources.some(source => source.on)">
         <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
           <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
         </svg>
@@ -53,10 +52,11 @@
     <div class="source-row">
       <span class="source-label">Sources:</span>
       <template x-for="src in sources" :key="src.id">
-        <div class="source-toggle" :class="src.on ? 'on' : ''" @click="src.on = !src.on">
+        <button class="source-toggle" type="button" :aria-pressed="src.on" :class="src.on ? 'on' : ''" @click="src.on = !src.on">
           <span class="source-dot"></span>
           <span x-text="src.label"></span>
-        </div>
+          <small aria-live="polite" x-text="providerStatuses[src.id] || ''"></small>
+        </button>
       </template>
     </div>
   </section>
@@ -68,7 +68,7 @@
     <div class="projects-panel">
       <div class="panel-header">
         <span class="panel-title">Projects</span>
-        <button class="btn btn-ghost btn-sm" @click="showNewProject = !showNewProject">+</button>
+        <button class="btn btn-ghost btn-sm" @click="showNewProject = !showNewProject" aria-label="New project">+</button>
       </div>
 
       <div class="new-project-form" x-show="showNewProject" x-cloak>
@@ -98,14 +98,14 @@
           </svg>
           All Clips
         </button>
+        <button class="project-all" :class="activeProjectFilter === 'unassigned' ? 'active' : ''" @click="setActiveProject('unassigned')">Unassigned</button>
 
         <template x-for="proj in projects" :key="proj.id">
           <div
             class="project-item"
             :class="activeProjectFilter === proj.id ? 'active' : ''"
-            @click="setActiveProject(proj.id)"
           >
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" x-text="proj.name"></span>
+            <button class="project-name" type="button" @click="setActiveProject(proj.id)" x-text="proj.name"></button>
             <button class="project-del" @click.stop="deleteProject(proj.id)" title="Delete project">×</button>
           </div>
         </template>
@@ -116,8 +116,71 @@
       </div>
     </div>
 
-    <!-- ── Results (centre) ── -->
     <div class="results-panel">
+      <section class="beats-panel" x-show="projectId" x-cloak>
+        <div class="panel-header">
+          <h2 class="panel-title">Script beats</h2>
+          <button class="btn btn-ghost btn-sm" @click="exportProject()"
+            :disabled="exporting || !beats.some(beat => beat.clips.some(clip => clip.selected))"
+            x-text="exporting ? 'Checking…' : 'Export project'"></button>
+        </div>
+        <form class="beat-add" @submit.prevent="createBeat()">
+          <input class="catalog-field" x-model="newBeatDescription" aria-label="New beat description" placeholder="Add a line from your script" maxlength="1000" required />
+          <button class="btn btn-primary btn-sm" type="submit">Add beat</button>
+        </form>
+        <div class="beat-tabs" x-show="beats.length">
+          <template x-for="beat in beats" :key="beat.id">
+            <button class="btn btn-ghost btn-sm beat-tab" :class="{ 'beat-active': activeBeatId === beat.id }"
+              :aria-pressed="activeBeatId === beat.id"
+              @click="activeBeatId = beat.id; beatDraft = null; rangeDraft = null">
+              <span x-text="beat.description"></span>
+              <small x-text="beat.clips.some(clip => clip.selected) ? 'Selected' : beat.clips.length ? 'Shortlisted' : 'Needs footage'"></small>
+            </button>
+          </template>
+        </div>
+        <template x-if="activeBeat">
+          <div class="active-beat">
+            <div class="beat-heading">
+              <strong x-text="activeBeat.description"></strong>
+              <button class="btn btn-ghost btn-sm" @click="beatDraft = { ...activeBeat }">Edit</button>
+              <button class="btn btn-ghost btn-sm" @click="deleteBeat(activeBeat.id)">Remove</button>
+            </div>
+            <template x-if="beatDraft">
+              <form class="beat-add" @submit.prevent="saveBeat()">
+                <input class="catalog-field" x-model="beatDraft.description" aria-label="Beat description" maxlength="1000" required />
+                <button class="btn btn-primary btn-sm">Save</button>
+                <button class="btn btn-ghost btn-sm" type="button" @click="beatDraft = null">Cancel</button>
+              </form>
+            </template>
+            <template x-for="pick in activeBeat.clips" :key="pick.clip_id">
+              <article class="beat-clip">
+                <div>
+                  <strong x-text="pick.title"></strong>
+                  <small x-text="[pick.source, pick.status || 'Shortlisted', pick.selected ? 'Selected' : '', pick.status === 'complete' && !pick.reviewed ? 'Needs rights review' : ''].filter(Boolean).join(' · ')"></small>
+                </div>
+                <div class="catalog-actions">
+                  <a class="btn btn-ghost btn-sm" x-show="externalURL(pick.source_url)" :href="externalURL(pick.source_url)" target="_blank" rel="noopener noreferrer">Source</a>
+                  <button class="btn btn-ghost btn-sm" x-show="!pick.status" @click="update(() => queueClip(pick.clip_id, projectId))">Download</button>
+                  <button class="btn btn-ghost btn-sm" x-show="pick.status === 'complete'"
+                    @click="openLocalPreview({ ...pick, id: pick.clip_id })">Preview</button>
+                  <button class="btn btn-ghost btn-sm" @click="setBeatClip(pick, !pick.selected)" x-text="pick.selected ? 'Deselect' : 'Select'"></button>
+                  <button class="btn btn-ghost btn-sm" x-show="pick.status === 'complete'"
+                    @click="rangeDraft = { ...pick }" x-text="pick.in != null || pick.out != null ? 'Edit in/out' : 'Mark in/out'"></button>
+                  <button class="btn btn-ghost btn-sm" @click="removeBeatClip(pick)">Remove</button>
+                </div>
+                <template x-if="rangeDraft?.clip_id === pick.clip_id">
+                  <form class="beat-add range-form" @submit.prevent="setBeatClip(rangeDraft, pick.selected)">
+                    <label>In (seconds) <input class="catalog-field" type="number" min="0" step="0.01" x-model.number="rangeDraft.in" /></label>
+                    <label>Out (seconds) <input class="catalog-field" type="number" min="0" step="0.01" x-model.number="rangeDraft.out" /></label>
+                    <button class="btn btn-primary btn-sm">Save points</button>
+                    <button class="btn btn-ghost btn-sm" type="button" @click="rangeDraft = null">Cancel</button>
+                  </form>
+                </template>
+              </article>
+            </template>
+          </div>
+        </template>
+      </section>
       <div class="panel-header">
         <span class="panel-title">Search Results</span>
         <div style="display:flex;align-items:center;gap:8px;">
@@ -150,7 +213,7 @@
           >
             <div class="card-thumb">
               <template x-if="video.thumbnail">
-                <img :src="video.thumbnail" :alt="video.title" loading="lazy" />
+                <img :src="externalURL(video.thumbnail)" :alt="video.title" loading="lazy" />
               </template>
               <template x-if="!video.thumbnail">
                 <div class="thumb-placeholder">▶</div>
@@ -168,11 +231,15 @@
             <div class="card-body">
               <div class="card-title" x-text="video.title"></div>
               <div class="card-actions">
-                <button class="card-btn" @click.stop="openPreview(video)">Preview</button>
+                <button class="card-btn" :disabled="!externalURL(video.preview_url)" @click.stop="openPreview(video)">Preview</button>
+                <a class="card-btn" x-show="externalURL(video.source_url)" :href="externalURL(video.source_url)" target="_blank" rel="noopener noreferrer" @click.stop>Source</a>
+                <button class="card-btn" x-show="activeBeat"
+                  @click.stop="shortlistClip(video.id)" :disabled="activeBeat?.clips.some(pick => pick.clip_id === video.id)">Shortlist</button>
                 <button
                   class="card-btn"
                   :class="dlClass(video.id)"
-                  @click.stop="openDownloadModal(video)"
+                  @click.stop="dlStates[video.id] === 'error' ? openDetails(library.find(clip => clip.id === video.id)) : openDownloadModal(video)"
+                  :disabled="!video.download_url || dlStates[video.id] === 'active'"
                   x-text="dlLabel(video.id)"
                 ></button>
               </div>
@@ -201,33 +268,39 @@
             <span class="lib-filter-badge" x-text="projectName(activeProjectFilter)"></span>
           </template>
         </span>
-        <button class="btn btn-ghost btn-sm" @click="loadLibrary()">↺</button>
+        <button class="btn btn-ghost btn-sm" @click="update(() => loadLibrary())" aria-label="Refresh library">↺</button>
       </div>
 
+      <input class="catalog-field library-search" type="search" x-model="libraryQuery" aria-label="Search library" placeholder="Search titles, tags, and notes" />
       <div class="library-scroll">
         <div class="empty-state" x-show="filteredLibrary.length === 0" style="padding:28px 8px;">
           <div class="empty-icon">📁</div>
-          <div x-text="activeProjectFilter ? 'No clips in this project' : 'No downloads yet'"></div>
+          <div x-text="libraryQuery.trim() ? 'No clips match your search' : activeProjectFilter ? 'No clips in this view' : 'No downloads yet'"></div>
         </div>
 
         <template x-for="item in filteredLibrary" :key="item.id">
           <div class="lib-item">
             <div class="lib-thumb">
               <template x-if="item.thumbnail">
-                <img :src="item.thumbnail" :alt="item.title" loading="lazy" />
+                <img :src="externalURL(item.thumbnail)" :alt="item.title" loading="lazy" />
               </template>
-              <template x-if="!item.thumbnail">▶</template>
+              <template x-if="!item.thumbnail"><span aria-hidden="true">▶</span></template>
             </div>
             <div class="lib-info">
               <div class="lib-title" x-text="item.title"></div>
               <div class="lib-meta" x-text="item.source + (item.duration ? ' · ' + fmtDur(item.duration) : '')"></div>
-              <template x-if="item.project_name">
-                <div class="lib-project" x-text="'📁 ' + item.project_name"></div>
-              </template>
-              <span class="lib-status" :class="item.status" x-text="item.status"></span>
+              <div class="lib-project" x-show="item.project_ids?.length" x-text="(item.project_ids || []).map(id => projectName(id)).filter(Boolean).join(' · ')"></div>
+              <span class="lib-status" :class="item.status" x-text="item.status === 'complete' ? (item.reviewed ? 'Reviewed' : 'Needs rights review') : item.status"></span>
+              <small class="clip-error" x-show="item.job_error" x-text="item.job_error"></small>
+              <div class="catalog-actions">
+                <button class="btn btn-ghost btn-sm" x-show="item.status === 'complete'" @click="openLocalPreview(item)">Play</button>
+                <button class="btn btn-ghost btn-sm" @click="openDetails(item)">Details</button>
+                <button class="btn btn-ghost btn-sm" x-show="activeBeat" @click="shortlistClip(item.id)"
+                  :disabled="activeBeat?.clips.some(pick => pick.clip_id === item.id)">Shortlist</button>
+                <button class="btn btn-ghost btn-sm" x-show="item.status === 'error'" @click="retryDownload(item.id)">Retry</button>
+                <button class="lib-del" x-show="item.status === 'complete' || item.status === 'error'" @click="deleteClip(item.id)" aria-label="Delete media">×</button>
+              </div>
             </div>
-            <button class="lib-retry" x-show="item.status === 'error'" @click="retryDownload(item.id)" title="Retry download">↻</button>
-            <button class="lib-del" @click="deleteClip(item.id)" title="Remove">×</button>
           </div>
         </template>
       </div>
@@ -247,17 +320,11 @@
       <div class="modal-body">
         <label class="field-label">Save to project</label>
         <select class="field-select" x-model="pendingProjectId">
-          <option value="">— No project (downloads/) —</option>
+          <option value="">No project</option>
           <template x-for="proj in projects" :key="proj.id">
             <option :value="proj.id" x-text="proj.name"></option>
           </template>
         </select>
-        <div style="margin-top:10px;font-family:var(--mono);font-size:10px;color:var(--text-dim);">
-          Files are saved to
-          <span style="color:var(--amber);"
-            x-text="pendingProjectId ? 'downloads/' + projectSlug(pendingProjectId) + '/' : 'downloads/'">
-          </span>
-        </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-ghost" @click="downloadModal = null">Cancel</button>
@@ -273,8 +340,51 @@
     </div>
   </div>
 
+  <template x-if="clipDetails">
+    <div class="modal-overlay" @click.self="clipDetails = null" @keydown.escape.window="clipDetails = null">
+      <div class="modal-box" role="dialog" aria-modal="true" aria-label="Clip details">
+        <div class="modal-header">
+          <div class="modal-title" x-text="clipDetails.title"></div>
+          <button class="modal-close" @click="clipDetails = null" aria-label="Close details">✕</button>
+        </div>
+        <div class="modal-body clip-details">
+          <div class="catalog-actions">
+            <a class="btn btn-ghost btn-sm" x-show="externalURL(clipDetails.source_url)" :href="externalURL(clipDetails.source_url)" target="_blank" rel="noopener noreferrer">Source page</a>
+            <a class="btn btn-ghost btn-sm" x-show="externalURL(clipDetails.license_url)" :href="externalURL(clipDetails.license_url)" target="_blank" rel="noopener noreferrer">License terms</a>
+            <button class="btn btn-ghost btn-sm" x-show="clipDetails.status === 'error'" @click="retryDownload(clipDetails.id); clipDetails = null">Retry download</button>
+          </div>
+          <p x-text="[clipDetails.creator, clipDetails.license || 'License unknown'].filter(Boolean).join(' · ')"></p>
+          <label class="field-label" for="clip-tags">Tags</label>
+          <input class="catalog-field" id="clip-tags" x-model="clipDetails.tags" maxlength="1000" placeholder="wide shot, rain, city" />
+          <label class="field-label" for="clip-notes">Notes</label>
+          <textarea class="catalog-field" id="clip-notes" x-model="clipDetails.notes" maxlength="4000" rows="3"></textarea>
+          <label class="review-box"><input type="checkbox" x-model="clipDetails.reviewed" /> Reviewed rights for my intended use</label>
+          <label class="field-label" for="clip-project">Project membership</label>
+          <div class="catalog-actions">
+            <template x-for="projectId in (clipDetails.project_ids || [])" :key="projectId">
+              <button type="button" class="btn btn-ghost btn-sm" @click="changeMembership(clipDetails.id, projectId, false)"
+                x-text="projectName(projectId) + ' ×'" :aria-label="'Remove from ' + projectName(projectId)"></button>
+            </template>
+          </div>
+          <div class="beat-add">
+            <select class="field-select" id="clip-project" x-model="clipProjectId">
+              <option value="">Choose a project</option>
+              <template x-for="project in projects.filter(project => !(clipDetails.project_ids || []).includes(project.id))" :key="project.id">
+                <option :value="project.id" x-text="project.name"></option>
+              </template>
+            </select>
+            <button class="btn btn-ghost" :disabled="!clipProjectId" @click="changeMembership(clipDetails.id, clipProjectId, true)">Add</button>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-primary" @click="saveDetails()">Save details</button>
+        </div>
+      </div>
+    </div>
+  </template>
+
   <!-- ── Preview modal ── -->
-  <div class="modal-overlay preview-modal" x-show="preview" @click.self="preview = null" x-cloak>
+  <div class="modal-overlay preview-modal" x-show="preview" @keydown.escape.window="preview = null" @click.self="preview = null" x-cloak>
     <div class="modal-box" @click.stop>
       <div class="modal-header">
         <div class="modal-header-left">
@@ -283,22 +393,22 @@
         <button class="modal-close" @click="preview = null">✕</button>
       </div>
       <div class="modal-video">
-        <template x-if="preview?.source === 'youtube'">
+        <template x-if="preview && !preview.local && preview.source === 'youtube'">
           <iframe :src="preview.preview_url + '?autoplay=1&rel=0'" allow="autoplay; fullscreen" allowfullscreen></iframe>
         </template>
-        <template x-if="preview?.source === 'archive'">
+        <template x-if="preview && !preview.local && preview.source === 'archive'">
           <iframe :src="preview.preview_url" allow="fullscreen" allowfullscreen></iframe>
         </template>
-        <template x-if="preview?.source !== 'youtube' && preview?.source !== 'archive'">
-          <video :src="preview?.preview_url" controls autoplay style="background:#000;"></video>
+        <template x-if="preview && (preview.local || (preview.source !== 'youtube' && preview.source !== 'archive'))">
+          <video :src="preview?.preview_url" @error="toast('Could not play this file. Check the source or file format.', 'error')" controls autoplay style="background:#000;"></video>
         </template>
       </div>
       <div class="preview-footer">
         <div>
           <div class="preview-meta" x-text="preview?.source + (preview?.duration ? ' · ' + fmtDur(preview.duration) : '') + (preview?.width ? ' · ' + preview.width + '×' + preview.height : '')"></div>
-          <div class="preview-license" x-text="preview?.license"></div>
+          <div class="preview-license" x-text="preview?.license || 'License unknown'"></div>
         </div>
-        <button class="btn btn-primary" @click="openDownloadModal(preview); preview = null">
+        <button class="btn btn-primary" x-show="!preview?.local && preview?.download_url" @click="openDownloadModal(preview); preview = null">
           ↓ Save to Library
         </button>
       </div>

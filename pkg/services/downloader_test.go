@@ -1,205 +1,100 @@
-package services_test
+package services
 
 import (
+	"context"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"broll-rs/pkg/config"
 	"broll-rs/pkg/db"
 	"broll-rs/pkg/models"
-	"broll-rs/pkg/services"
 )
 
-func TestExtFromSimpleURL(t *testing.T) {
-	if got := services.ExtFromURL("https://example.com/video.mp4"); got != "mp4" {
-		t.Errorf("expected 'mp4', got '%s'", got)
+func TestYouTubeDownloadUsesProviderID(t *testing.T) {
+	original := "https://example.com/"
+	got, err := downloadURL(models.LibraryVideo{
+		ID: "youtube_abcdefghijk", Source: "youtube", OriginalURL: &original,
+	})
+	if err != nil || got != "https://www.youtube.com/watch?v=abcdefghijk" {
+		t.Fatalf("downloadURL = %q, %v", got, err)
 	}
 }
 
-func TestExtFromURLWithQueryString(t *testing.T) {
-	if got := services.ExtFromURL("https://example.com/video.webm?token=abc"); got != "webm" {
-		t.Errorf("expected 'webm', got '%s'", got)
-	}
-}
-
-func TestExtFromURLNoExtension(t *testing.T) {
-	if got := services.ExtFromURL("https://example.com/video"); got != "mp4" {
-		t.Errorf("expected 'mp4', got '%s'", got)
-	}
-}
-
-func TestExtFromURLLongExtensionFallsBack(t *testing.T) {
-	if got := services.ExtFromURL("https://example.com/video.download"); got != "mp4" {
-		t.Errorf("expected 'mp4', got '%s'", got)
-	}
-}
-
-func TestExtFromURLMov(t *testing.T) {
-	if got := services.ExtFromURL("https://cdn.example.com/clip.mov"); got != "mov" {
-		t.Errorf("expected 'mov', got '%s'", got)
-	}
-}
-
-func TestFindFileWithPrefixFindsFile(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "broll-test-*")
+func TestMediaTransportRejectsUnapprovedProvider(t *testing.T) {
+	client := mediaClient("pexels")
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/media.mp4", nil)
 	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
+		t.Fatal(err)
 	}
-	defer os.RemoveAll(tmpDir)
-
-	filePath := filepath.Join(tmpDir, "abc123.mp4")
-	if err := os.WriteFile(filePath, []byte("data"), 0644); err != nil {
-		t.Fatalf("failed to create file: %v", err)
-	}
-
-	path, found := services.FindFileWithPrefix(tmpDir, "abc123")
-	if !found {
-		t.Fatal("expected file to be found")
-	}
-	if filepath.Base(path) != "abc123.mp4" {
-		t.Errorf("expected file abc123.mp4, got %s", filepath.Base(path))
+	if _, err := client.Do(req); err == nil || !strings.Contains(err.Error(), "unapproved media destination") {
+		t.Fatalf("expected destination rejection, got %v", err)
 	}
 }
 
-func TestFindFileWithPrefixReturnsNoneWhenNoMatch(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "broll-test-*")
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestWriteMediaRejectsOversizeResponse(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
+		t.Fatal(err)
 	}
-	defer os.RemoveAll(tmpDir)
-
-	filePath := filepath.Join(tmpDir, "xyz999.mp4")
-	if err := os.WriteFile(filePath, []byte("data"), 0644); err != nil {
-		t.Fatalf("failed to create file: %v", err)
+	defer root.Close()
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: maxMediaBytes + 1,
+			Body:          io.NopCloser(strings.NewReader("")),
+		}, nil
+	})}
+	if err := writeMedia(context.Background(), client, root, "https://example.com/media.mp4", "clip.mp4"); err == nil {
+		t.Fatal("oversize media accepted")
 	}
-
-	_, found := services.FindFileWithPrefix(tmpDir, "abc123")
-	if found {
-		t.Error("expected file not to be found")
+	if _, err := root.Stat("clip.mp4"); !os.IsNotExist(err) {
+		t.Fatalf("oversize media created an output file, stat error = %v", err)
 	}
 }
 
-func TestFindFileWithPrefixEmptyDir(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "broll-test-*")
+func TestQueueRecoveryAfterRestart(t *testing.T) {
+	catalog, err := db.InitDB(":memory:")
 	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
+		t.Fatal(err)
 	}
-	defer os.RemoveAll(tmpDir)
-
-	_, found := services.FindFileWithPrefix(tmpDir, "abc")
-	if found {
-		t.Error("expected file not to be found")
+	dir := t.TempDir()
+	clip := models.LibraryVideo{ID: "pexels_22", Title: "Interrupted clip", Source: "pexels", Status: "downloading"}
+	missing := models.LibraryVideo{ID: "pexels_23", Title: "Missing file", Source: "pexels", Status: "complete"}
+	if err := catalog.Create(&[]models.LibraryVideo{clip, missing}).Error; err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestDownloadDirectStreamsToFile(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("fake video bytes"))
-	}))
-	defer server.Close()
-
-	tmpDir, err := os.MkdirTemp("", "broll-test-*")
-	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
+	stage := filepath.Join(dir, ".broll-stage-interrupted")
+	if err := os.Mkdir(stage, 0700); err != nil {
+		t.Fatal(err)
 	}
-	defer os.RemoveAll(tmpDir)
-
-	client := server.Client()
-	url := server.URL + "/video.mp4"
-
-	path, err := services.DownloadDirect(client, url, tmpDir, "test_id")
-	if err != nil {
-		t.Fatalf("DownloadDirect failed: %v", err)
+	if err := reconcileDownloads(catalog, dir); err != nil {
+		t.Fatal(err)
 	}
-
-	contents, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("failed to read downloaded file: %v", err)
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Fatalf("interrupted stage remains: %v", err)
 	}
-	if string(contents) != "fake video bytes" {
-		t.Errorf("expected 'fake video bytes', got '%s'", string(contents))
+	for id, want := range map[string]string{clip.ID: "pending", missing.ID: "error"} {
+		var record models.LibraryVideo
+		if err := catalog.First(&record, "id = ?", id).Error; err != nil || record.Status != want {
+			t.Fatalf("%s = %q, want %q (%v)", id, record.Status, want, err)
+		}
 	}
-}
-
-func TestDownloadDirectFailsOn404(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer server.Close()
-
-	tmpDir, err := os.MkdirTemp("", "broll-test-*")
-	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
+	worked, err := RunNextDownload(context.Background(), catalog, config.Config{DownloadsDir: dir})
+	if !worked || err != nil {
+		t.Fatalf("pending job was not processed: %v %v", worked, err)
 	}
-	defer os.RemoveAll(tmpDir)
-
-	client := server.Client()
-	url := server.URL + "/missing.mp4"
-
-	_, err = services.DownloadDirect(client, url, tmpDir, "test_id")
-	if err == nil {
-		t.Error("expected error on 404, got nil")
-	}
-}
-
-func TestResolveDirWithNoProjectReturnsBase(t *testing.T) {
-	gormDB, err := db.InitDB("sqlite::memory:")
-	if err != nil {
-		t.Fatalf("InitDB failed: %v", err)
-	}
-	cfg := config.Config{
-		DownloadsDir: "/tmp/broll-test",
-	}
-
-	dir := services.ResolveDir(gormDB, cfg, nil)
-	if dir != "/tmp/broll-test" {
-		t.Errorf("expected /tmp/broll-test, got %s", dir)
-	}
-}
-
-func TestResolveDirWithUnknownProjectReturnsBase(t *testing.T) {
-	gormDB, err := db.InitDB("sqlite::memory:")
-	if err != nil {
-		t.Fatalf("InitDB failed: %v", err)
-	}
-	cfg := config.Config{
-		DownloadsDir: "/tmp/broll-test",
-	}
-
-	pid := "unknown-id"
-	dir := services.ResolveDir(gormDB, cfg, &pid)
-	if dir != "/tmp/broll-test" {
-		t.Errorf("expected /tmp/broll-test, got %s", dir)
-	}
-}
-
-func TestResolveDirWithKnownProjectReturnsSlugDir(t *testing.T) {
-	gormDB, err := db.InitDB("sqlite::memory:")
-	if err != nil {
-		t.Fatalf("InitDB failed: %v", err)
-	}
-	proj := models.Project{
-		ID:        "p1",
-		Name:      "Nature Docs",
-		Slug:      "nature-docs",
-		CreatedAt: "2024-01-01",
-	}
-	if err := gormDB.Create(&proj).Error; err != nil {
-		t.Fatalf("failed to insert project: %v", err)
-	}
-
-	cfg := config.Config{
-		DownloadsDir: "/tmp/broll-test",
-	}
-
-	pid := "p1"
-	dir := services.ResolveDir(gormDB, cfg, &pid)
-	expected := filepath.Join("/tmp/broll-test", "nature-docs")
-	if dir != expected {
-		t.Errorf("expected %s, got %s", expected, dir)
+	var failed models.LibraryVideo
+	if err := catalog.First(&failed, "id = ?", clip.ID).Error; err != nil || failed.Status != "error" || failed.JobError == "" {
+		t.Fatalf("expected a recorded job failure, got %+v (%v)", failed, err)
 	}
 }

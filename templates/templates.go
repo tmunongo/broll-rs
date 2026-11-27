@@ -11,4 +11,5 @@ var AppCSS string
 //go:embed app.js
 var AppJS string
 
-// Package templates embeds frontend static assets.
+//go:embed vendor/alpine-3.13.3.min.js
+var AlpineJS string
